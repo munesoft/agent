@@ -39,6 +39,12 @@ function primary(mod, ...names) {
   return mod;
 }
 
+/** Combine the caller's signal with a helper's own, so cancelling either one works. */
+function anySignal(...signals) {
+  const present = signals.filter(Boolean);
+  return present.length > 1 ? AbortSignal.any(present) : present[0];
+}
+
 /**
  * Is an optional package installed? (used by tests/examples to skip gracefully)
  * Note: some stack packages ship a broken/ESM-only `main`, so `require.resolve(pkg)`
@@ -57,4 +63,4 @@ function isAvailable(pkg) {
   }
 }
 
-module.exports = { IntegrationError, requireDep, importDep, primary, isAvailable };
+module.exports = { IntegrationError, requireDep, importDep, primary, anySignal, isAvailable };

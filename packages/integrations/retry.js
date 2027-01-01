@@ -5,7 +5,7 @@
  * Wrap a flaky tool handler (or any async fn) so transient failures (429/5xx/network)
  * are retried with AI-aware exponential backoff + jitter and Retry-After support.
  */
-const { requireDep, primary } = require("./_load");
+const { requireDep, primary, anySignal } = require("./_load");
 
 function _retryx() { return primary(requireDep("@munesoft/retryx", "withRetry"), "retryx"); }
 
@@ -33,7 +33,7 @@ function retryableTool(tool, opts = {}) {
   return {
     ...tool,
     handler: (args, ctx = {}) =>
-      _retryx()((rctx) => handler(args, { ...ctx, signal: rctx.signal, attempt: rctx.attempt }), opts),
+      _retryx()((rctx) => handler(args, { ...ctx, signal: anySignal(ctx.signal, rctx.signal), attempt: rctx.attempt }), opts),
   };
 }
 

@@ -21,6 +21,8 @@
  * minLength/maxLength, pattern, array items, defaults).
  */
 
+const { normalizeField, matchesType } = require("../schema/json-schema");
+
 const DEFAULTS = { threshold: 0.45, ambiguityGap: 0.08 };
 
 class ActionRouter {
@@ -44,7 +46,7 @@ class ActionRouter {
   async route(intent) {
     if (!intent?.action) throw new RouterError("Intent must have an action field");
     if (intent.action === "unknown")
-      throw new UnresolvableIntentError(`Could not determine action for: "${intent.raw || "unknown"}"`);
+      throw new UnresolvableIntentError(`Could not determine action for: "${intent.raw || "unknown"}"${intent.reason ? ` (${intent.reason})` : ""}`);
 
     const decision = this._score(intent.action);
 
@@ -163,14 +165,6 @@ class ActionRouter {
 }
 
 // ── Field helpers ─────────────────────────────────────────────────────────────
-function normalizeField(fieldDef) {
-  if (typeof fieldDef === "string") {
-    const optional = fieldDef.endsWith("?");
-    return { type: optional ? fieldDef.slice(0, -1) : fieldDef, required: !optional };
-  }
-  return { required: true, ...fieldDef };
-}
-
 function validateConstraints(key, value, def) {
   if (def.enum && !def.enum.includes(value)) return `Param "${key}" must be one of ${def.enum.join(", ")}`;
   if (def.type === "number" || def.type === "integer") {
@@ -183,8 +177,7 @@ function validateConstraints(key, value, def) {
     if (def.pattern && !new RegExp(def.pattern).test(value)) return `Param "${key}" does not match ${def.pattern}`;
   }
   if (def.type === "array" && def.items) {
-    const bad = value.find(v => typeof v !== def.items && !(def.items === "array" && Array.isArray(v)));
-    if (bad !== undefined) return `Param "${key}" items must be ${def.items}`;
+    if (!value.every(v => matchesType(def.items, v))) return `Param "${key}" items must be ${def.items}`;
   }
   return null;
 }

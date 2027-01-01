@@ -9,19 +9,20 @@
  *   xAI Grok · Perplexity AI · DeepSeek · Alibaba Qwen · Baidu ERNIE
  *   Hugging Face · Ollama (local) · Together AI · Groq · Fireworks AI
  *   OpenRouter · AI21 Labs · NovitaAI
- *   + Any OpenAI-compatible endpoint via OpenAIAdapter({ baseURL })
+ *   + any OpenAI-compatible endpoint via createLLM("openai-compatible", { baseURL, model })
  *
- * FRAMEWORK BRIDGES (23):
+ * FRAMEWORK BRIDGES (22):
  *   LangChain · LangGraph · CrewAI · Microsoft AutoGen
  *   OpenAI Agents SDK · OpenAI Swarm · LlamaIndex · Semantic Kernel
  *   Haystack · Flowise · Dust · AgentGPT · OpenDevin · SuperAGI
  *   MetaGPT · SmolAgents · Agno · Linux Foundation AAIF
- *   Model Context Protocol (MCP) · n8n · Zapier · Make · AutoGPT
+ *   Model Context Protocol (MCP) · n8n · Zapier · Make
  */
 
 const { BaseLLMAdapter, LLMError, LLMConfigError } = require("./base");
 
 const {
+  OpenAICompatibleAdapter, CustomOpenAIAdapter,
   OpenAIAdapter, ClaudeAdapter, GeminiAdapter, VertexAIAdapter,
   AzureOpenAIAdapter, BedrockAdapter, MistralAdapter, CohereAdapter,
   GrokAdapter, PerplexityAdapter, DeepSeekAdapter, QwenAdapter, ERNIEAdapter,
@@ -40,6 +41,7 @@ const {
 // ── Provider map ──────────────────────────────────────────────────────────────
 
 const PROVIDERS = {
+  "openai-compatible": CustomOpenAIAdapter, "custom": CustomOpenAIAdapter,
   "openai": OpenAIAdapter, "gpt": OpenAIAdapter,
   "claude": ClaudeAdapter, "anthropic": ClaudeAdapter,
   "gemini": GeminiAdapter, "google": GeminiAdapter, "google-deepmind": GeminiAdapter, "deepmind": GeminiAdapter,
@@ -125,6 +127,7 @@ module.exports = {
   createLLM, createBridge, listProviders, listBridges,
   BaseLLMAdapter, LLMError, LLMConfigError,
   // Providers
+  OpenAICompatibleAdapter, CustomOpenAIAdapter,
   OpenAIAdapter, ClaudeAdapter, GeminiAdapter, VertexAIAdapter,
   AzureOpenAIAdapter, BedrockAdapter, MistralAdapter, CohereAdapter,
   GrokAdapter, PerplexityAdapter, DeepSeekAdapter, QwenAdapter, ERNIEAdapter,

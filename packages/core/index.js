@@ -1,5 +1,6 @@
 "use strict";
 
+const { randomUUID }      = require("node:crypto");
 const { IntentParser }    = require("../intent");
 const { ToolRegistry }    = require("../tools");
 const { ActionRouter }    = require("../router");
@@ -8,6 +9,7 @@ const { MemoryLayer }     = require("../memory");
 const { Guardrails }      = require("../guardrails");
 const { EventBus }        = require("../events");
 const { Verifier }        = require("../verify");
+const { ApprovalDeniedError } = require("../approval");
 
 /**
  * @munesoft/agent — Core Agent
@@ -83,169 +85,110 @@ class Agent {
   }
 
   /**
-   * Run the full pipeline with a natural language input.
+   * Run the full pipeline with a natural language input. Failures are returned on the
+   * response (`success: false`, `error`), not thrown.
    * @param {string} input
-   * @param {object} context
+   * @param {object} context  `sessionId`, `signal`, plus anything your tools need
    * @returns {Promise<AgentResponse>}
    */
-  async run(input, context = {}) {
-    const sessionId  = context.sessionId || `sess_${Date.now()}`;
+  run(input, context = {}) { return this._run(input, context, () => {}); }
+
+  /**
+   * Same pipeline as run(), reporting each stage to a callback for real-time UIs.
+   * @param {string} input
+   * @param {Function} onEvent - (stage, data) => void
+   * @returns {Promise<AgentResponse>}
+   */
+  stream(input, onEvent = () => {}, context = {}) { return this._run(input, context, onEvent); }
+
+  async _run(input, context, onStage) {
+    const sessionId  = context.sessionId || `sess_${randomUUID()}`;
     const runContext = { ...context, agent: this, memory: this.memory, sessionId };
     const start      = Date.now();
     const steps      = [];
+    const publish    = (event, data) => this.events.emit(event, { ...data, sessionId });
+    const respond    = fields => new AgentResponse({ input, steps, duration: Date.now() - start, sessionId, ...fields });
 
-    this.events.emit("agent.run", { input, sessionId });
+    onStage("start", { input });
+    publish("agent.run", { input });
 
     try {
-      // Step 1 — Sanitize
-      const sanitized = this.guardrails
-        ? this.guardrails.sanitizeInput(input)
-        : (typeof input === "string" ? input.trim() : String(input));
-
+      // 1 — Sanitize
+      const sanitized = this.guardrails ? this.guardrails.sanitizeInput(input) : String(input).trim();
+      onStage("sanitized", { input: sanitized });
       this.memory.addMessage("user", sanitized);
 
-      // Step 2 — Middleware
+      // 2 — Middleware
       let processed = sanitized;
       for (const mw of this._middlewares) processed = (await mw(processed, runContext)) || processed;
 
-      // Step 3 — Parse intent
-      const intent = await this.parser.parse(processed, this.registry.list());
+      // 3 — Parse and validate intent
+      const intent = await this.parser.parse(processed, this.registry.list(), { signal: context.signal });
       if (this.debug) console.log("[Agent] Intent:", intent);
-      this.events.emit("intent.parsed", { intent, sessionId });
-
-      // Step 4 — Validate intent
+      onStage("intent", { intent });
+      publish("intent.parsed", { intent });
       if (this.guardrails) this.guardrails.validateIntent(intent);
 
-      // Step 5 — Route (brain)
+      // 4 — Route (brain)
       const { tool, args, decision } = await this.router.route(intent);
-      this.events.emit("tool.selected", { tool: tool.name, args, decision, sessionId });
+      onStage("routing", { tool: tool.name, args, decision });
+      publish("tool.selected", { tool: tool.name, args, decision });
 
-      if (this.approval) {
-        const request = { agent: this, input: sanitized, intent, tool, args, context: runContext };
-        if (typeof this.approval === "function") {
-          if (await this.approval(request) !== true) throw new (require("../approval").ApprovalDeniedError)("Action was not approved", request);
-        } else if (typeof this.approval.authorize === "function") await this.approval.authorize(request);
-      }
+      // 5 — Approval
+      await this._authorize({ agent: this, input: sanitized, intent, tool, args, context: runContext });
 
-      // Step 6/7 — Execute + verify + (optional) repair loop
+      // 6 — Execute + verify + (optional) repair loop
       let result, verification = null, repairs = 0;
       while (true) {
         result = await this.engine.execute(tool, args, runContext);
-        this.events.emit("tool.executed", { tool: tool.name, success: result.success, duration: result.duration, sessionId });
+        onStage("executed", { tool: tool.name, success: result.success, output: result.output });
+        publish("tool.executed", { tool: tool.name, success: result.success, duration: result.duration });
         steps.push({ attempt: repairs, tool: tool.name, success: result.success, output: result.output });
 
-        // Output guardrails
         if (this.guardrails && result.success) this.guardrails.validateOutput(result, tool);
 
         // No verifier, or the tool itself errored → nothing to verify/repair
         if (!this.verifier || !result.success) break;
 
         verification = await this.verifier.verify(result.output, { input: sanitized, tool: tool.name, args });
-        this.events.emit("verify.checked", { passed: verification.passed, score: verification.score, feedback: verification.feedback, sessionId });
-
+        onStage("verified", { passed: verification.passed, score: verification.score });
+        publish("verify.checked", { passed: verification.passed, score: verification.score, feedback: verification.feedback });
         if (verification.passed || repairs >= this.maxRepairs) break;
 
         repairs++;
-        this.events.emit("repair.attempt", { attempt: repairs, feedback: verification.feedback, sessionId });
+        onStage("repair", { attempt: repairs, feedback: verification.feedback });
+        publish("repair.attempt", { attempt: repairs, feedback: verification.feedback });
         // Feed the verification failure back into the run context so the tool can adapt.
         runContext._verification = { failed: true, feedback: verification.feedback, previousOutput: result.output };
       }
 
-      // Step 8 — Memory
+      // 7 — Memory
       this.memory.set("last_action", tool.name);
       this.memory.set("last_result", result.toJSON());
       this.memory.addMessage("agent", result.success ? `Executed ${tool.name} successfully.` : `Failed: ${result.error?.message}`);
-      this.events.emit("memory.updated", { keys: ["last_action", "last_result"], sessionId });
+      publish("memory.updated", { keys: ["last_action", "last_result"] });
 
-      const success = result.success && (!verification || verification.passed);
-      return new AgentResponse({
-        success, input: sanitized, intent, tool: tool.name, decision,
-        output: result.output, error: result.error, verification, steps, repairs,
-        duration: Date.now() - start, sessionId,
+      const response = respond({
+        success: result.success && (!verification || verification.passed),
+        input: sanitized, intent, tool: tool.name, decision,
+        output: result.output, error: result.error, verification, repairs,
       });
-
-    } catch (err) {
-      this.events.emit("agent.error", { error: err.message, sessionId });
-      if (this._onError) {
-        const handled = await this._onError(err, { input, context: runContext });
-        if (handled) return handled;
-      }
-      return new AgentResponse({ success: false, input, intent: null, tool: null, decision: null, output: null, error: err, verification: null, steps, repairs: 0, duration: Date.now() - start, sessionId });
-    }
-  }
-
-  /**
-   * Stream the agent run — emits events as each stage completes.
-   * Useful for real-time UIs. Returns a final AgentResponse.
-   * @param {string} input
-   * @param {Function} onEvent - (stage, data) => void
-   */
-  async stream(input, onEvent = () => {}, context = {}) {
-    const emit = (stage, data) => { onEvent(stage, data); };
-    emit("start", { input });
-
-    const sessionId  = context.sessionId || `sess_${Date.now()}`;
-    const runContext = { ...context, agent: this, memory: this.memory, sessionId };
-    const start      = Date.now();
-    const steps      = [];
-
-    try {
-      const sanitized = this.guardrails ? this.guardrails.sanitizeInput(input) : input.trim();
-      emit("sanitized", { input: sanitized });
-      this.memory.addMessage("user", sanitized);
-
-      let processed = sanitized;
-      for (const mw of this._middlewares) processed = (await mw(processed, runContext)) || processed;
-
-      const intent = await this.parser.parse(processed, this.registry.list());
-      emit("intent", { intent });
-      if (this.guardrails) this.guardrails.validateIntent(intent);
-
-      const { tool, args, decision } = await this.router.route(intent);
-      emit("routing", { tool: tool.name, args, decision });
-
-      if (this.approval) {
-        const request = { agent: this, input: sanitized, intent, tool, args, context: runContext };
-        if (typeof this.approval === "function") {
-          if (await this.approval(request) !== true) throw new (require("../approval").ApprovalDeniedError)("Action was not approved", request);
-        } else if (typeof this.approval.authorize === "function") await this.approval.authorize(request);
-      }
-
-      let result, verification = null, repairs = 0;
-      while (true) {
-        result = await this.engine.execute(tool, args, runContext);
-        emit("executed", { tool: tool.name, success: result.success, output: result.output });
-        steps.push({ attempt: repairs, tool: tool.name, success: result.success, output: result.output });
-
-        if (this.guardrails && result.success) this.guardrails.validateOutput(result, tool);
-        if (!this.verifier || !result.success) break;
-
-        verification = await this.verifier.verify(result.output, { input: sanitized, tool: tool.name, args });
-        emit("verified", { passed: verification.passed, score: verification.score });
-        if (verification.passed || repairs >= this.maxRepairs) break;
-
-        repairs++;
-        emit("repair", { attempt: repairs, feedback: verification.feedback });
-        runContext._verification = { failed: true, feedback: verification.feedback, previousOutput: result.output };
-      }
-
-      this.memory.set("last_action", tool.name);
-      this.memory.set("last_result", result.toJSON());
-      this.memory.addMessage("agent", result.success ? `Done: ${tool.name}` : `Error: ${result.error?.message}`);
-
-      const success = result.success && (!verification || verification.passed);
-      const response = new AgentResponse({
-        success, input: sanitized, intent, tool: tool.name, decision,
-        output: result.output, error: result.error, verification, steps, repairs,
-        duration: Date.now() - start, sessionId,
-      });
-      emit("done", { response });
+      onStage("done", { response });
       return response;
 
     } catch (err) {
-      emit("error", { error: err.message });
-      return new AgentResponse({ success: false, input, intent: null, tool: null, decision: null, output: null, error: err, verification: null, steps, repairs: 0, duration: Date.now() - start, sessionId });
+      onStage("error", { error: err.message });
+      publish("agent.error", { error: err.message });
+      const handled = this._onError && await this._onError(err, { input, context: runContext });
+      return handled || respond({ success: false, error: err });
     }
+  }
+
+  async _authorize(request) {
+    if (!this.approval) return;
+    if (typeof this.approval === "function") {
+      if (await this.approval(request) !== true) throw new ApprovalDeniedError("Action was not approved", request);
+    } else if (typeof this.approval.authorize === "function") await this.approval.authorize(request);
   }
 
   streamEvents(input, context = {}) { return require("../stream").streamAgent(this, input, context); }
@@ -271,7 +214,7 @@ class Agent {
 }
 
 class AgentResponse {
-  constructor({ success, input, intent, tool, decision, output, error, verification, steps, repairs, duration, sessionId }) {
+  constructor({ success, input, intent = null, tool = null, decision, output = null, error, verification, steps, repairs, duration, sessionId }) {
     this.success      = success;
     this.input        = input;
     this.intent       = intent;

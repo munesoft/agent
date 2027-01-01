@@ -8,7 +8,6 @@
 [![install size](https://img.shields.io/bundlephobia/minzip/@munesoft/agent.svg)](https://bundlephobia.com/package/@munesoft/agent)
 [![node](https://img.shields.io/node/v/@munesoft/agent.svg)](https://nodejs.org)
 [![license](https://img.shields.io/npm/l/@munesoft/agent.svg)](./LICENSE)
-![tests](https://img.shields.io/badge/tests-200%20passing-brightgreen)
 ![munesoft stack](https://img.shields.io/badge/munesoft%20stack-9%20integrations-8a2be2)
 
 ---
@@ -28,10 +27,10 @@ sanitize → parse intent → guardrails → ROUTER BRAIN → execute → VERIFY
 - **Session memory** — searchable episodic history so a later agent knows what earlier runs already did
 - **File-safe orchestration** — multiple agents in parallel without stomping on each other's files
 - **Hardened guardrails** — input sanitization, secret/PII redaction, rate limits, allow/block lists
-- **21 LLM providers · 23 framework bridges** — every major model + plug into any ecosystem
+- **21 LLM providers · 22 framework bridges** — every major model + plug into any ecosystem
 - **Multi-agent orchestration & visual workflows** — pipelines, parallel, routing, handoff, node graphs
 - **Munesoft-stack integrations** — opt-in adapters for retryx, asyncx, logx, envx, idx, objx, memoryx, loopx, api-normalizer
-- **Zero-dependency core** — pure Node.js (>= 16), CommonJS. Integrations are optional peer deps you install only if you use them
+- **Zero-dependency core** — pure Node.js (>= 22). Works with `require` and `import`. Integrations are optional peer deps you install only if you use them
 
 ```js
 const { createAgent, createLLM, checks } = require("@munesoft/agent");
@@ -47,13 +46,7 @@ const res = await agent.run("Send invoice to John for $200");
 // → { success, output, tool, decision, verification, repairs, steps, sessionId }
 ```
 
-> **Upgrading from 1.x?** `route()` is now **async** and `agent.run()` resolves to a
-> richer `AgentResponse` (adds `decision`, `verification`, `repairs`, `steps`). This is
-> the breaking change behind the 2.0 bump — `await` your router calls.
->
-> **New in 3.0 —** the opt-in [Munesoft Stack Integration](#munesoft-stack-integration)
-> layer at `@munesoft/agent/integrations`. The core stays zero-dependency; adapters
-> lazy-load their package only when called.
+> **Upgrading from 3.x?** See [Upgrading to 4.0](#upgrading-to-40).
 
 ---
 
@@ -61,6 +54,13 @@ const res = await agent.run("Send invoice to John for $200");
 
 ```bash
 npm install @munesoft/agent
+```
+
+Requires Node.js 22 or newer. Use either module style:
+
+```js
+const { createAgent } = require("@munesoft/agent"); // CommonJS
+import { createAgent } from "@munesoft/agent";      // ES modules / TypeScript
 ```
 
 ---
@@ -215,9 +215,9 @@ if (ctxHistory.available()) agent.addTool(makeRecallTool(ctxHistory));
 
 ## File-Safe Orchestration
 
-`Orchestrator.parallel()` runs tasks concurrently — but concurrent agents editing the same
-files is a classic footgun. `FileCoordinator` adds advisory file claims so overlapping edits
-are **rejected** (default) or **serialized**, and `researchThenEdit()` wires the
+Concurrent agents editing the same files is a classic footgun. When tasks declare `files`,
+`Orchestrator.parallel()` and `safeParallel()` use `FileCoordinator` claims so overlapping edits
+are **rejected** (default) or **serialized** (`new Orchestrator({ onConflict: "serialize" })`), and `researchThenEdit()` wires the
 "research subagent runs first, then editors run file-safely" pattern end to end.
 
 ```js
@@ -339,22 +339,44 @@ See [`examples/stack-agent.js`](examples/stack-agent.js) for a full end-to-end s
 
 ## LLM Providers
 
-Every major provider. Same interface. Native function calling on all.
+Every major provider, one interface.
 
 ```js
 const { createLLM } = require("@munesoft/agent");
 
-const llm = createLLM("openai",      { apiKey: process.env.OPENAI_API_KEY });
-const llm = createLLM("claude",      { apiKey: process.env.ANTHROPIC_API_KEY });
-const llm = createLLM("gemini",      { apiKey: process.env.GEMINI_API_KEY });
-const llm = createLLM("grok",        { apiKey: process.env.XAI_API_KEY });
-const llm = createLLM("ollama",      { model: "llama3.2" });                              // local
-const llm = createLLM("openrouter",  { apiKey: "...", model: "anthropic/claude-3.5-sonnet" }); // any model
+createLLM("openai",     { apiKey: process.env.OPENAI_API_KEY });
+createLLM("claude",     { apiKey: process.env.ANTHROPIC_API_KEY, effort: "high" });
+createLLM("gemini",     { apiKey: process.env.GEMINI_API_KEY, model: "gemini-4-carbon" });
+createLLM("ollama",     { model: "qwen3" });                                   // local
+createLLM("openrouter", { apiKey: "...", model: "openai/gpt-sol-latest" });     // any model
+createLLM("openai-compatible", { baseURL: "http://localhost:8000/v1", model: "my-model" }); // vLLM, LM Studio, a gateway…
 
 // Shared API across every provider
-await llm.complete({ system, user, format: "json" });
-await llm.functionCall({ system, user, tools });
+await llm.complete({ system, user });                 // text
+await llm.complete({ system, user, format: "json" }); // JSON text
+await llm.complete({ system, user, schema });         // JSON text in the shape of your JSON Schema
+await llm.functionCall({ system, user, tools });      // { action, params, confidence }
+for await (const text of llm.stream({ system, user })) process.stdout.write(text);
 ```
+
+| Option | Meaning |
+|--------|---------|
+| `apiKey`, `model`, `baseURL` | Keys fall back to the provider's usual environment variable |
+| `effort` | Reasoning effort, in the provider's own terms (`"low"`, `"high"`, …) |
+| `temperature`, `maxTokens` | Sent only if you set them; many reasoning models reject `temperature`. Claude requires a limit, so its `maxTokens` defaults to 16000 |
+| `requestTimeout`, `maxRetries` | 120000 ms (300000 for Ollama) and 2. Rate limits, 5xx and network errors are retried, honouring `Retry-After` |
+| `onUsage` | `({ provider, model, inputTokens, outputTokens }) => {}` after each call |
+| `headers`, `extraBody` | Merged into every request, for provider features not covered here |
+| `api` | OpenAI and Azure: `"responses"` (default) or `"chat"` |
+| `fallbacks` | Claude: `"default"` lets Anthropic retry a safety refusal on another model |
+
+Pass `signal` to any call to cancel it. Failures throw an `LLMError` with `status`, `code` and
+`retryable`; a Claude refusal has `code: "refusal"`.
+
+Model names change often: each provider has a sensible default, but set `model` yourself in
+production. The Claude default, `claude-opus-5-6`, needs 30-day data retention; organizations with
+zero data retention should use `claude-opus-5-5`. `schema` is not applied on Bedrock or the older
+ERNIE key-and-secret route, and Cohere and Bedrock return `stream()` output in one piece.
 
 | Provider | Key | Provider | Key |
 |----------|-----|----------|-----|
@@ -394,9 +416,12 @@ const handler = mcp.createServerHandler(agent.registry); // serve tools over MCP
 
 **Agent frameworks:** LangChain · LangGraph · CrewAI · Microsoft AutoGen · OpenAI Agents SDK ·
 OpenAI Swarm · LlamaIndex · Semantic Kernel · Haystack · SmolAgents · Agno · MetaGPT ·
-SuperAGI · AgentGPT · OpenDevin · Flowise · Dust · AutoGPT
+SuperAGI · AgentGPT · OpenDevin · Flowise · Dust
 **Protocols:** Model Context Protocol (MCP) · Linux Foundation AAIF
 **Automation:** n8n · Zapier · Make (Integromat)
+
+The Zapier bridge uses Zapier's AI Actions API, which Zapier's documentation has replaced with
+Zapier MCP. For new projects, connect an MCP client to Zapier and import its tools with `MCPDiscovery`.
 
 ```js
 const { listBridges } = require("@munesoft/agent");
@@ -505,22 +530,24 @@ await agent.stream("Send invoice to John for $200", (stage, data) => {
 │   ├── tools/                  # Tool Registry (aliases, tags)
 │   ├── events/                 # Event Bus (emitAsync, waitFor, wildcard)
 │   ├── orchestrator/           # Multi-agent orchestrator (file-aware parallel)
+│   ├── schema/                 # defineTool + JSON Schema conversion
 │   ├── workflow/               # Visual Workflow Builder
 │   ├── integrations/           # Opt-in munesoft-stack adapters (lazy-loaded)
 │   └── llm/
 │       ├── index.js            # Factory: createLLM, createBridge, listProviders/Bridges
-│       ├── base.js             # BaseLLMAdapter (HTTP hardening: request timeout, non-2xx)
+│       ├── base.js             # BaseLLMAdapter
+│       ├── http.js             # Shared fetch layer: retries, timeouts, abort, streaming
 │       ├── providers/          # 21 LLM provider adapters
-│       └── bridges/            # 23 framework bridges
+│       └── bridges/            # 22 framework bridges
 ├── examples/
 │   ├── invoice-agent.js        support-agent.js     multi-agent.js
 │   ├── workflow.js             verified-agent.js    research-then-edit.js
 │   └── stack-agent.js          # Full munesoft-stack showcase
 └── tests/
-    ├── run-all.js              # Core suite (47)
-    ├── run-v2.js               # v2 suite (136)
-    ├── run-integration.js      # End-to-end orchestration (3)
-    └── run-integrations.js     # Munesoft-stack adapters (14, self-skipping)
+    ├── run-*.js                # Core, v2, power-feature, orchestration and stack suites
+    ├── providers.test.js       # Every provider against a local mock server
+    ├── regressions.test.js     # Behaviour fixed or added in 4.0
+    └── types/                  # TypeScript checks for index.d.ts
 ```
 
 ---
@@ -528,21 +555,16 @@ await agent.stream("Send invoice to John for $200", (stage, data) => {
 ## Testing
 
 ```bash
-npm test                # 186 core tests (core + v2 + integration) — zero deps required
-npm run test:integrations  # 14 munesoft-stack adapter tests (skips packages you don't have)
-npm run test:all        # everything (200 tests)
+npm test                   # framework tests; no API keys or network needed
+npm run test:integrations  # munesoft-stack adapters (skips packages you don't have)
+npm run test:types         # type definitions
+npm run test:all           # everything
 
 npm run example            # invoice agent
 npm run example:verified   # router brain + verification + auto-repair
 npm run example:research   # session memory + file-safe orchestration
 npm run example:stack      # full munesoft-stack integration
 ```
-
----
-
-## License
-
-MIT © Munesoft
 
 ---
 
@@ -555,8 +577,8 @@ The framework now includes optional, zero-dependency building blocks for product
 - **Model routing and fallbacks** — `ModelRouter` selects models by policy and automatically falls back when a provider fails or its circuit is cooling down.
 - **Observability and evaluations** — `TraceCollector` captures lifecycle events, spans, token usage, cost, and OTLP-shaped exports; `Evaluator` runs weighted quality metrics.
 - **Async streaming** — consume agent lifecycle progress and the final response through `agent.streamEvents()` or `streamAgent()` as an async iterator.
-- **Schema-first tools** — `defineTool()` accepts JSON Schema or Zod-compatible `safeParse` schemas and validates inputs before handlers run.
-- **MCP discovery** — `MCPDiscovery` discovers tools from multiple MCP clients and safely namespaces them in a `ToolRegistry`.
+- **Schema-first tools** — `defineTool()` accepts JSON Schema, Zod, or any [Standard Schema](https://standardschema.dev) validator, sends the full schema to the model, and validates inputs before handlers run. Zod 4 exports its own JSON Schema; with Zod 3 or Valibot, pass `jsonSchema` as well so the model sees the parameters.
+- **MCP discovery** — `MCPDiscovery` discovers tools from multiple MCP clients (following pagination) and safely namespaces them in a `ToolRegistry`. Tool errors are thrown as `MCPToolError`.
 - **Plugins** — `PluginRegistry` installs and removes reusable tools, agents, workflows, memory adapters, and policy bundles.
 
 ```js
@@ -584,3 +606,26 @@ for await (const update of agent.streamEvents("deploy billing")) {
   renderProgress(update);
 }
 ```
+
+---
+
+## Upgrading to 4.0
+
+Most code runs unchanged. Check these:
+
+- **Node.js 22 or newer** is required.
+- **Default models changed** for nearly every provider, because the old ones are retired or about to be. Set `model` to keep a specific one.
+- **OpenAI and Azure use the Responses API**, which current models need for tool calls. Pass `api: "chat"` for Chat Completions, or `apiVersion` for Azure's dated deployment route. A custom OpenAI `baseURL` still uses Chat Completions.
+- **`temperature` (0.2) and `maxTokens` (1024) are no longer sent by default.** Set them if you relied on them.
+- **ERNIE** needs only an API key now; passing `secretKey` keeps the older route.
+- **Agent `execution` options now apply to tools.** They were silently ignored, so `retries` you set there will start taking effect.
+- **`Orchestrator.parallel()` now honours `files`**, rejecting tasks that claim the same file.
+- **Failed handoffs, MCP tool errors and non-2xx webhook replies are now failures** instead of looking like results.
+
+The full list is in the [changelog](./CHANGELOG.md).
+
+---
+
+## License
+
+MIT © Munesoft

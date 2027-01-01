@@ -5,12 +5,16 @@
  * Pipeline, parallel, smart routing, agent handoff.
  */
 
+const { safeParallel, FileCoordinator } = require("../coordination");
+
 class Orchestrator {
   constructor(opts = {}) {
     this._agents  = new Map();
     this.debug    = opts.debug    || false;
     this.maxDepth = opts.maxDepth || 5;
     this.timeout  = opts.timeout  || 30000;
+    this.coordinator = opts.coordinator || new FileCoordinator({ debug: this.debug });
+    this.onConflict  = opts.onConflict  || "reject";
   }
 
   // ── Registration ───────────────────────────────────────────────────────────
@@ -68,21 +72,16 @@ class Orchestrator {
   // ── Parallel ───────────────────────────────────────────────────────────────
 
   /**
-   * Run multiple agents simultaneously.
-   * @param {Array<{agent, input}>} tasks
+   * Run multiple agents simultaneously. Tasks that declare `files` never overlap on the
+   * same file: a conflicting task fails, or waits if `onConflict` is "serialize".
+   * @param {Array<{agent, input, files?}>} tasks
    */
   async parallel(tasks, context = {}) {
     if (!tasks?.length) throw new OrchestratorError("Parallel needs at least one task");
     if (this.debug) console.log(`[Orchestrator] parallel x${tasks.length}`);
     const start = Date.now();
 
-    const settled = await Promise.all(
-      tasks.map(({ agent, input }, i) =>
-        this.run(agent, input, { ...context, _parallelIndex: i })
-          .then(result => ({ agent, input, result, error: null }))
-          .catch(error => ({ agent, input, result: null, error }))
-      )
-    );
+    const { raw: settled } = await safeParallel(this, tasks, { coordinator: this.coordinator, onConflict: this.onConflict, context });
 
     return new ParallelResult({ tasks: settled, success: settled.every(t => t.result?.success), duration: Date.now() - start });
   }
@@ -119,7 +118,8 @@ class Orchestrator {
           const depth = (ctx._depth || 0) + 1;
           if (depth > orch.maxDepth) throw new Error(`Max handoff depth (${orch.maxDepth}) exceeded`);
           const r = await orch.run(target, task, { ...ctx, _depth: depth });
-          return r.output || { delegated: true, agent: target };
+          if (!r.success) throw r.error || new OrchestratorError(`Handoff to "${target}" did not succeed`);
+          return r.output ?? { delegated: true, agent: target };
         },
         options: { tags: ["handoff"] },
       });
@@ -155,7 +155,7 @@ class PipelineResult {
     this.success     = success;
     this.duration    = duration;
     this.stoppedAt   = stoppedAt;
-    this.finalOutput = steps.at(-1)?.result?.output || null;
+    this.finalOutput = steps.at(-1)?.result?.output ?? null;
     this.timestamp   = new Date().toISOString();
   }
   toJSON() {
@@ -169,7 +169,7 @@ class ParallelResult {
     this.tasks     = tasks;
     this.success   = success;
     this.duration  = duration;
-    this.outputs   = tasks.map(t => ({ agent: t.agent, output: t.result?.output, success: t.result?.success, error: t.error?.message || null }));
+    this.outputs   = tasks.map(t => ({ agent: t.agent, output: t.result?.output, success: t.result?.success ?? false, error: t.error?.message || null }));
     this.timestamp = new Date().toISOString();
   }
   toJSON() { return { success: this.success, duration: this.duration, outputs: this.outputs }; }

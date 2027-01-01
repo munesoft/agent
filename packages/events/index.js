@@ -38,11 +38,14 @@ class EventBus {
     return this;
   }
 
+  _record(event, payload) {
+    this._history.push({ event, payload, timestamp: new Date().toISOString() });
+    if (this._history.length > this._maxHistory) this._history.shift();
+  }
+
   /** Emit an event */
   emit(event, payload = {}) {
-    const entry = { event, payload, timestamp: new Date().toISOString() };
-    if (this._history.length >= this._maxHistory) this._history.shift();
-    this._history.push(entry);
+    this._record(event, payload);
 
     // Specific handlers
     this._handlers.get(event)?.forEach(h => { try { h(payload); } catch {} });
@@ -55,9 +58,7 @@ class EventBus {
    * Unlike emit(), rejections/throws are swallowed per-handler but all are awaited.
    */
   async emitAsync(event, payload = {}) {
-    const entry = { event, payload, timestamp: new Date().toISOString() };
-    if (this._history.length >= this._maxHistory) this._history.shift();
-    this._history.push(entry);
+    this._record(event, payload);
 
     const run = async (h, arg) => { try { await h(arg); } catch {} };
     const jobs = [];

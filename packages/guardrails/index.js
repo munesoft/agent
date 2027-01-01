@@ -9,12 +9,29 @@
 
 // ── Secret / PII patterns ─────────────────────────────────────────────────────
 const SECRET_PATTERNS = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED_JWT]"],        // JWTs
-  [/\bBearer\s+[A-Za-z0-9._-]{16,}\b/g,                       "Bearer [REDACTED]"],     // bearer tokens
-  [/\b(?:sk|pk|rk|api|key|token|secret)[-_][A-Za-z0-9]{16,}\b/gi, "[REDACTED_KEY]"],    // prefixed API keys
-  [/\b(?:\d[ -]?){13,16}\b/g,                                 "[REDACTED_CARD]"],       // card numbers
+  [/\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/g,                   "Bearer [REDACTED]"],     // bearer tokens
+  [/\b(?:sk|pk|rk)[-_](?=[\w-]*\d)[\w-]{16,}/g,              "[REDACTED_KEY]"],        // OpenAI, Anthropic, Stripe…
+  [/\b(?:sk|pk|rk|api|key|token|secret)[-_][A-Za-z0-9]{16,}\b/gi, "[REDACTED_KEY]"],    // other prefixed keys
+  [/\b(?:gh[pousr]|github_pat|npm|hf|gsk)_\w{20,}/g,         "[REDACTED_KEY]"],        // GitHub, npm, Hugging Face, Groq
+  [/\b(?:xai|glpat|xox[abeprs])-[\w-]{16,}/g,                "[REDACTED_KEY]"],        // xAI, GitLab, Slack
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,                         "[REDACTED_KEY]"],        // AWS access key IDs
+  [/\bAIza[\w-]{35}/g,                                       "[REDACTED_KEY]"],        // Google API keys
+  [/\b\d(?:[ -]?\d){12,18}\b/g, match => (isCardNumber(match) ? "[REDACTED_CARD]" : match)],
   [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,     "[REDACTED_EMAIL]"],      // emails
 ];
+
+/** Card-network prefix plus a Luhn checksum, so timestamps and order numbers are left alone. */
+function isCardNumber(text) {
+  const digits = text.replace(/\D/g, "");
+  if (!/^(?:4\d{12}|[2-6]\d{13,18})$/.test(digits)) return false;
+  const sum = [...digits].reverse().reduce((total, char, index) => {
+    const value = Number(char) * (index % 2 ? 2 : 1);
+    return total + (value > 9 ? value - 9 : value);
+  }, 0);
+  return sum % 10 === 0;
+}
 
 /** Mask common secrets/PII (API keys, JWTs, bearer tokens, cards, emails) in a string. */
 function redact(s) {
@@ -67,7 +84,7 @@ class Guardrails {
   validateIntent(intent) {
     this.checkRate();
     if (!intent?.action)                           throw new GuardrailError("Intent must have an action");
-    if (intent.action === "unknown")               throw new UnknownIntentError("Agent could not determine action");
+    if (intent.action === "unknown")               throw new UnknownIntentError(`Agent could not determine action${intent.reason ? ` (${intent.reason})` : ""}`);
     if (this.allowedActions && !this.allowedActions.includes(intent.action))
       throw new BlockedActionError(`Action "${intent.action}" not in allowedActions`);
     if (this.blockedActions.includes(intent.action))

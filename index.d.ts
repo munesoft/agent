@@ -17,18 +17,23 @@ export interface FieldSchema {
 
 export type ToolSchema = Record<string, FieldType | `${FieldType}?` | FieldSchema>;
 
+/** A JSON Schema document. */
+export type JsonSchema = { [key: string]: any };
+
 export interface ToolOptions { timeout?: number; retries?: number; retryDelay?: number; maxBackoff?: number; jitter?: boolean; breakerThreshold?: number; breakerCooldown?: number; tags?: string[]; aliases?: string[]; }
 
 export interface Tool<A = any, O = any> {
   name: string;
   description: string;
   schema?: ToolSchema;
+  /** Full JSON Schema for the input. Sent to models in place of `schema` when present. */
+  inputSchema?: JsonSchema;
   aliases?: string[];
   handler: (args: A, context: RunContext) => Promise<O> | O;
   options?: ToolOptions;
 }
 
-export interface Intent { action: string; params?: Record<string, unknown>; confidence?: number; raw?: string; }
+export interface Intent { action: string; params?: Record<string, unknown>; confidence?: number; raw?: string; /** Why the model could not decide. */ reason?: string; }
 
 export interface RouteDecision {
   strategy: "exact" | "alias" | "tag" | "fuzzy" | "fallback" | "ambiguous" | "llm-disambiguated" | "none";
@@ -163,13 +168,13 @@ export class CircuitOpenError extends Error {}
 export class ToolRegistry {
   register(tool: Tool): this; override(tool: Tool): this; unregister(name: string): this;
   get(name: string): Tool | null; has(name: string): boolean;
-  list(): Array<{ name: string; description: string; schema: ToolSchema; aliases: string[]; tags: string[] }>;
+  list(): Array<{ name: string; description: string; schema: ToolSchema; inputSchema?: JsonSchema; aliases: string[]; tags: string[] }>;
   getByTag(tag: string): any[];
 }
 export class ToolRegistryError extends Error {}
 export class IntentParser {
   constructor(opts?: { llmProvider?: LLMAdapter; fallbackRules?: any[]; useFunctionCalling?: boolean; debug?: boolean });
-  parse(input: string, availableTools?: any[]): Promise<Intent>;
+  parse(input: string, availableTools?: any[], opts?: { signal?: AbortSignal }): Promise<Intent>;
   addRule(rule: any): this;
 }
 export class IntentParseError extends Error {}
@@ -273,7 +278,7 @@ export const globalBus: EventBus;
 
 // ── Orchestration ────────────────────────────────────────────────────────────────
 export class Orchestrator {
-  constructor(opts?: { debug?: boolean; maxDepth?: number; timeout?: number; coordinator?: FileCoordinator });
+  constructor(opts?: { debug?: boolean; maxDepth?: number; timeout?: number; coordinator?: FileCoordinator; onConflict?: "reject" | "serialize" });
   register(name: string, agent: Agent): this; unregister(name: string): this;
   get(name: string): Agent; has(name: string): boolean; list(): string[];
   run(name: string, input: string, context?: object): Promise<AgentResponse>;
@@ -299,45 +304,100 @@ export class WorkflowBuilder {
   log(id: string, message: string): this; retry(id: string, config: { targetNode: string; maxRetries?: number }): this;
   connect(from: string, to: string, label?: string): this; build(): Workflow;
 }
-export class Workflow { name: string; execute(orchestrator: Orchestrator, input?: any, options?: DurableRunOptions): Promise<WorkflowResult>; run(orchestrator: Orchestrator, input?: any, options?: DurableRunOptions): Promise<WorkflowResult>; resume(orchestrator: Orchestrator, runId: string, options: DurableRunOptions): Promise<WorkflowResult>; toJSON(): object; }
+export class Workflow { name: string; execute(orchestrator: Orchestrator, input?: any, options?: DurableRunOptions): Promise<WorkflowResult>; run(orchestrator: Orchestrator, input?: any, options?: DurableRunOptions): Promise<WorkflowResult>; resume(orchestrator: Orchestrator, runId: string, options: DurableRunOptions): Promise<WorkflowResult>; diagram(): string; toJSON(): object; }
 export class WorkflowResult { success: boolean; runId?: string; toJSON(): object; }
 export class WorkflowError extends Error {}
 
 // ── LLM ──────────────────────────────────────────────────────────────────────────
-export interface LLMOptions { apiKey?: string; model?: string; baseURL?: string; temperature?: number; maxTokens?: number; requestTimeout?: number; debug?: boolean; }
-export interface LLMAdapter {
-  complete(args: { system?: string; user: string; format?: "json" }): Promise<string>;
-  functionCall?(args: { system?: string; user: string; tools: any[] }): Promise<Intent>;
+export interface LLMUsage { provider: string; model: string; inputTokens: number; outputTokens: number; }
+export interface LLMOptions {
+  apiKey?: string; model?: string; baseURL?: string;
+  /** Sent only when set; many reasoning models reject it. */
+  temperature?: number;
+  /** Sent only when set, except for Claude, which requires a limit (default 16000). */
+  maxTokens?: number;
+  /** Reasoning effort, in the provider's own terms. */
+  effort?: string;
+  /** Milliseconds without a response, or between streamed chunks. Default 120000. */
+  requestTimeout?: number;
+  /** Extra attempts after a rate limit, 5xx or network error. Default 2. */
+  maxRetries?: number;
+  headers?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
+  onUsage?: (usage: LLMUsage) => void;
+  debug?: boolean;
 }
-export class BaseLLMAdapter implements LLMAdapter { constructor(opts?: LLMOptions); complete(args: { system?: string; user: string; format?: "json" }): Promise<string>; functionCall(args: { system?: string; user: string; tools: any[] }): Promise<Intent>; }
-export class LLMError extends Error {}
-export class LLMConfigError extends LLMError {}
-export function createLLM(provider: string, opts?: LLMOptions): LLMAdapter;
+export interface OpenAIOptions extends LLMOptions { api?: "responses" | "chat"; }
+export interface AzureOpenAIOptions extends OpenAIOptions { endpoint?: string; deployment?: string; /** Selects the dated per-deployment route. */ apiVersion?: string; }
+export interface ClaudeOptions extends LLMOptions { fallbacks?: "default" | Array<{ model: string }>; }
+export interface VertexAIOptions extends LLMOptions { projectId?: string; accessToken?: string; location?: string; }
+export interface BedrockOptions extends LLMOptions { region?: string; bearerToken?: string; accessKeyId?: string; secretAccessKey?: string; sessionToken?: string; }
+export interface ERNIEOptions extends LLMOptions { secretKey?: string; }
+export interface OllamaOptions extends LLMOptions { host?: string; port?: number; }
+export interface OpenRouterOptions extends LLMOptions { siteUrl?: string; siteName?: string; }
+
+export interface CompletionArgs {
+  system?: string; user: string; format?: "json";
+  /** JSON Schema the reply must match. */
+  schema?: JsonSchema;
+  signal?: AbortSignal;
+}
+export interface FunctionCallArgs { system?: string; user: string; tools: any[]; signal?: AbortSignal; }
+export interface LLMAdapter {
+  complete(args: CompletionArgs): Promise<string>;
+  functionCall?(args: FunctionCallArgs): Promise<Intent>;
+  stream?(args: CompletionArgs): AsyncIterable<string>;
+}
+export class BaseLLMAdapter implements LLMAdapter {
+  constructor(opts?: LLMOptions);
+  model: string;
+  complete(args: CompletionArgs): Promise<string>;
+  functionCall(args: FunctionCallArgs): Promise<Intent>;
+  stream(args: CompletionArgs): AsyncGenerator<string>;
+}
+export class LLMError extends Error {
+  constructor(message: string, info?: { status?: number; code?: string; retryable?: boolean; retryAfter?: number | null; cause?: unknown });
+  status: number | null; code: string | null; retryable: boolean; retryAfter: number | null;
+}
+export class LLMConfigError extends LLMError { constructor(message: string); }
+
+export function createLLM(provider: "openai" | "gpt", opts?: OpenAIOptions): OpenAIAdapter;
+export function createLLM(provider: "claude" | "anthropic", opts?: ClaudeOptions): ClaudeAdapter;
+export function createLLM(provider: "azure" | "azure-openai" | "microsoft", opts?: AzureOpenAIOptions): AzureOpenAIAdapter;
+export function createLLM(provider: "bedrock" | "aws" | "aws-bedrock", opts?: BedrockOptions): BedrockAdapter;
+export function createLLM(provider: "vertex" | "vertexai" | "google-vertex", opts?: VertexAIOptions): VertexAIAdapter;
+export function createLLM(provider: "ollama" | "local", opts?: OllamaOptions): OllamaAdapter;
+export function createLLM(provider: "openai-compatible" | "custom", opts: LLMOptions & { baseURL: string; model: string }): CustomOpenAIAdapter;
+type TypedProvider = "openai" | "gpt" | "claude" | "anthropic" | "azure" | "azure-openai" | "microsoft" | "bedrock" | "aws" | "aws-bedrock" | "vertex" | "vertexai" | "google-vertex" | "ollama" | "local" | "openai-compatible" | "custom";
+export function createLLM<P extends string>(provider: P extends TypedProvider ? never : P, opts?: LLMOptions & Record<string, any>): BaseLLMAdapter;
 export function createBridge(framework: string, opts?: object): FrameworkBridge;
 export function listProviders(): string[];
 export function listBridges(): string[];
 
-export class OpenAIAdapter extends BaseLLMAdapter {}
-export class ClaudeAdapter extends BaseLLMAdapter {}
+/** Base for any provider with an OpenAI-style /chat/completions endpoint. */
+export class OpenAICompatibleAdapter extends BaseLLMAdapter {}
+export class CustomOpenAIAdapter extends OpenAICompatibleAdapter { constructor(opts: LLMOptions & { baseURL: string; model: string }); }
+export class OpenAIAdapter extends OpenAICompatibleAdapter { constructor(opts?: OpenAIOptions); }
+export class AzureOpenAIAdapter extends OpenAIAdapter { constructor(opts?: AzureOpenAIOptions); }
+export class ClaudeAdapter extends BaseLLMAdapter { constructor(opts?: ClaudeOptions); }
+export class VertexAIAdapter extends GeminiAdapter { constructor(opts?: VertexAIOptions); }
+export class BedrockAdapter extends BaseLLMAdapter { constructor(opts?: BedrockOptions); }
+export class ERNIEAdapter extends OpenAICompatibleAdapter { constructor(opts?: ERNIEOptions); }
+export class OllamaAdapter extends BaseLLMAdapter { constructor(opts?: OllamaOptions); }
+export class OpenRouterAdapter extends OpenAICompatibleAdapter { constructor(opts?: OpenRouterOptions); }
 export class GeminiAdapter extends BaseLLMAdapter {}
-export class VertexAIAdapter extends BaseLLMAdapter {}
-export class AzureOpenAIAdapter extends BaseLLMAdapter {}
-export class BedrockAdapter extends BaseLLMAdapter {}
-export class MistralAdapter extends BaseLLMAdapter {}
+export class MistralAdapter extends OpenAICompatibleAdapter {}
 export class CohereAdapter extends BaseLLMAdapter {}
-export class GrokAdapter extends BaseLLMAdapter {}
-export class PerplexityAdapter extends BaseLLMAdapter {}
-export class DeepSeekAdapter extends BaseLLMAdapter {}
-export class QwenAdapter extends BaseLLMAdapter {}
-export class ERNIEAdapter extends BaseLLMAdapter {}
-export class HuggingFaceAdapter extends BaseLLMAdapter {}
-export class OllamaAdapter extends BaseLLMAdapter {}
-export class TogetherAdapter extends BaseLLMAdapter {}
-export class GroqAdapter extends BaseLLMAdapter {}
-export class FireworksAdapter extends BaseLLMAdapter {}
-export class OpenRouterAdapter extends BaseLLMAdapter {}
-export class AI21Adapter extends BaseLLMAdapter {}
-export class NovitaAdapter extends BaseLLMAdapter {}
+export class GrokAdapter extends OpenAICompatibleAdapter {}
+export class PerplexityAdapter extends OpenAIAdapter {}
+export class DeepSeekAdapter extends OpenAICompatibleAdapter {}
+export class QwenAdapter extends OpenAICompatibleAdapter {}
+export class HuggingFaceAdapter extends OpenAICompatibleAdapter {}
+export class TogetherAdapter extends OpenAICompatibleAdapter {}
+export class GroqAdapter extends OpenAICompatibleAdapter {}
+export class FireworksAdapter extends OpenAICompatibleAdapter {}
+export class AI21Adapter extends OpenAICompatibleAdapter {}
+export class NovitaAdapter extends OpenAICompatibleAdapter {}
 
 export interface FrameworkBridge { readonly name: string; readonly debug: boolean; [key: string]: any; }
 export class LangChainBridge implements FrameworkBridge { constructor(opts?: object); readonly name: string; readonly debug: boolean; [key: string]: any; }
@@ -376,7 +436,7 @@ export class FileCheckpointStore implements CheckpointStore { constructor(opts?:
 export interface DurableRunOptions { checkpointStore?: CheckpointStore; store?: CheckpointStore; runId?: string; resume?: boolean; maxSteps?: number; signal?: AbortSignal; context?: object; }
 export function runDurable(workflow: Workflow, orchestrator: Orchestrator, input?: object, opts?: DurableRunOptions): Promise<WorkflowResult>;
 export class DurableWorkflowError extends Error {}
-export class ModelRouter extends BaseLLMAdapter { constructor(opts?: { routes?: ModelRoute[]; fallback?: LLMAdapter; maxFailures?: number; cooldown?: number }); add(route: ModelRoute): this; list(): Array<{ name: string; healthy: boolean; priority: number }>; stream(args: any): AsyncGenerator<any>; }
+export class ModelRouter extends BaseLLMAdapter { constructor(opts?: { routes?: ModelRoute[]; fallback?: LLMAdapter; maxFailures?: number; cooldown?: number }); add(route: ModelRoute): this; list(): Array<{ name: string; healthy: boolean; priority: number }>; }
 export interface ModelRoute { name?: string; adapter: LLMAdapter; priority?: number; when?: (args: any) => boolean; }
 export class ModelRouterError extends Error {}
 export class TraceCollector { constructor(opts?: { serviceName?: string; maxEvents?: number }); attach(target: Agent | EventBus): () => void; detach(): this; record(name: string, attributes?: object): this; startSpan(name: string, attributes?: object): { span: any; end(status?: string, extra?: object): any }; recordUsage(usage: { model?: string; inputTokens?: number; outputTokens?: number; cost?: number }): this; summary(): { events: number; spans: number; inputTokens: number; outputTokens: number; cost: number }; exportOTLP(): object; }
@@ -388,13 +448,21 @@ export type AgentStreamItem = { type: "event"; event: string; data: any } | { ty
 export function streamAgent(agent: Agent, input: string, context?: Partial<RunContext>): AsyncGenerator<AgentStreamItem>;
 export function collectStream(iterable: AsyncIterable<AgentStreamItem>): Promise<AgentStreamItem[]>;
 export class StreamError extends Error {}
-export function defineTool<A = any, O = any>(config: Tool<A, O> & { jsonSchema?: object; zod?: any }): Tool<A, O>;
+/** The part of a Standard Schema validator (Zod, Valibot, ArkType…) that defineTool uses. */
+export interface StandardSchema<Output = any> {
+  readonly "~standard": { readonly validate: (value: unknown) => any; readonly types?: { readonly input: any; readonly output: Output } | undefined };
+}
+type ToolBase<A, O> = Omit<Tool<A, O>, "schema">;
+export function defineTool<S extends StandardSchema, O = any>(config: ToolBase<NonNullable<S["~standard"]["types"]>["output"], O> & { schema: S; jsonSchema?: JsonSchema }): Tool<any, O>;
+export function defineTool<A = any, O = any>(config: ToolBase<A, O> & { schema?: ToolSchema | JsonSchema; jsonSchema?: JsonSchema; zod?: any }): Tool<A, O>;
 export function validateJsonSchema(schema: object, value: unknown): { valid: boolean; errors: string[] };
 export function jsonSchemaToToolSchema(schema: object): ToolSchema;
 export class SchemaDefinitionError extends Error {}
 export class ToolInputValidationError extends SchemaDefinitionError {}
 export class MCPDiscovery { constructor(opts?: { prefix?: boolean }); add(name: string, client: any, opts?: { prefix?: boolean }): this; remove(name: string): boolean; list(): string[]; discover(registry: ToolRegistry, opts?: { filter?: (tool: any, server: string) => boolean }): Promise<Array<{ server: string; source: string; name: string }>>; }
 export class MCPDiscoveryError extends Error {}
+/** A remote MCP tool reported a failure. */
+export class MCPToolError extends Error { result: any; }
 export interface AgentPlugin { name: string; version?: string; description?: string; setup(api: any): void | (() => void) | Promise<void | (() => void)>; teardown?(context: any): void | Promise<void>; }
 export class PluginRegistry { constructor(context?: { registry?: ToolRegistry; orchestrator?: Orchestrator; [key: string]: any }); install(plugin: AgentPlugin, options?: object): Promise<this>; uninstall(name: string): Promise<boolean>; has(name: string): boolean; list(): Array<{ name: string; version: string; description: string; installedAt: string }>; }
 export class PluginError extends Error {}

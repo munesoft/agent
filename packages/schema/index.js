@@ -1,27 +1,65 @@
 "use strict";
 
+const { matchesType } = require("./json-schema");
+
+/**
+ * Define a tool whose input is validated before the handler runs. Accepts the shorthand
+ * field map, a JSON Schema, or a validator object (Zod or any Standard Schema library).
+ */
 function defineTool(config) {
   if (!config?.name || typeof config.handler !== "function") throw new SchemaDefinitionError("defineTool requires name and handler");
-  const jsonSchema = config.jsonSchema || (config.schema?.type === "object" ? config.schema : null);
-  const zodSchema = config.zod || (typeof config.schema?.safeParse === "function" ? config.schema : null);
-  const toolSchema = jsonSchema ? jsonSchemaToToolSchema(jsonSchema) : (zodSchema ? {} : config.schema || {});
+  const validator   = findValidator(config);
+  const strict      = config.jsonSchema || (!validator && config.schema?.type === "object" ? config.schema : null);
+  const inputSchema = strict || (validator ? exportJsonSchema(validator) : null);
+  if (validator && !inputSchema) {
+    process.emitWarning(`Tool "${config.name}": this schema library cannot export JSON Schema, so models will not see the tool's parameters. Pass \`jsonSchema\` as well.`, "MunesoftAgentWarning");
+  }
   return {
     ...config,
-    schema: toolSchema,
+    schema: inputSchema ? jsonSchemaToToolSchema(inputSchema) : (validator ? {} : config.schema || {}),
+    ...(inputSchema ? { inputSchema } : {}),
     handler: async (args, context) => {
-      let parsed = args;
-      if (jsonSchema) {
-        const result = validateJsonSchema(jsonSchema, args);
+      if (strict) {
+        const result = validateJsonSchema(strict, args);
         if (!result.valid) throw new ToolInputValidationError(result.errors.join("; "));
       }
-      if (zodSchema) {
-        const result = await zodSchema.safeParseAsync?.(args) || zodSchema.safeParse(args);
-        if (!result.success) throw new ToolInputValidationError(result.error?.message || "Schema validation failed");
-        parsed = result.data;
-      }
-      return config.handler(parsed, context);
+      return config.handler(validator ? await validate(validator, args) : args, context);
     },
   };
+}
+
+function findValidator({ zod, schema }) {
+  if (zod) return zod;
+  return typeof schema?.safeParse === "function" || typeof schema?.["~standard"]?.validate === "function" ? schema : null;
+}
+
+async function validate(validator, args) {
+  const standard = validator["~standard"];
+  if (typeof standard?.validate === "function") {
+    const result = await standard.validate(args);
+    if (!result.issues) return result.value;
+    throw new ToolInputValidationError(result.issues.map(formatIssue).join("; "));
+  }
+  const result = typeof validator.safeParseAsync === "function" ? await validator.safeParseAsync(args) : validator.safeParse(args);
+  if (!result.success) throw new ToolInputValidationError(result.error?.message || "Schema validation failed");
+  return result.data;
+}
+
+function formatIssue(issue) {
+  const path = (issue.path || []).map(part => (part !== null && typeof part === "object" ? part.key : part)).join(".");
+  return path ? `${path}: ${issue.message}` : issue.message;
+}
+
+/** Ask the validator for the JSON Schema of its *input*, so fields with defaults stay optional. */
+function exportJsonSchema(validator) {
+  let schema = null;
+  try {
+    if (typeof validator["~standard"]?.jsonSchema?.input === "function") schema = validator["~standard"].jsonSchema.input({ target: "draft-2020-12" });
+    else if (typeof validator.toJSONSchema === "function") schema = validator.toJSONSchema({ io: "input" });
+  } catch { return null; } // some types (dates, transforms) have no JSON Schema form
+  if (schema?.type !== "object") return null;
+  const { $schema: _dialect, ...rest } = schema;
+  return rest;
 }
 
 function jsonSchemaToToolSchema(schema) {
@@ -35,14 +73,14 @@ function jsonSchemaToToolSchema(schema) {
 }
 
 function validateJsonSchema(schema, value, path = "$", errors = []) {
-  if (!matchesType(schema.type, value)) errors.push(path + " must be " + schema.type);
+  if (!matchesType(schema.type, value)) errors.push(path + " must be " + [].concat(schema.type).join(" or "));
   if (schema.enum && !schema.enum.includes(value)) errors.push(path + " must be one of " + schema.enum.join(", "));
-  if (schema.type === "object" && value && typeof value === "object" && !Array.isArray(value)) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
     for (const key of schema.required || []) if (value[key] === undefined) errors.push(path + "." + key + " is required");
     for (const [key, child] of Object.entries(schema.properties || {})) if (value[key] !== undefined) validateJsonSchema(child, value[key], path + "." + key, errors);
     if (schema.additionalProperties === false) for (const key of Object.keys(value)) if (!schema.properties?.[key]) errors.push(path + "." + key + " is not allowed");
   }
-  if (schema.type === "array" && Array.isArray(value) && schema.items) value.forEach((item, index) => validateJsonSchema(schema.items, item, path + "[" + index + "]", errors));
+  if (Array.isArray(value) && schema.items) value.forEach((item, index) => validateJsonSchema(schema.items, item, path + "[" + index + "]", errors));
   if (typeof value === "string") {
     if (schema.minLength != null && value.length < schema.minLength) errors.push(path + " is too short");
     if (schema.maxLength != null && value.length > schema.maxLength) errors.push(path + " is too long");
@@ -53,14 +91,6 @@ function validateJsonSchema(schema, value, path = "$", errors = []) {
     if (schema.maximum != null && value > schema.maximum) errors.push(path + " must be <= " + schema.maximum);
   }
   return { valid: errors.length === 0, errors };
-}
-function matchesType(type, value) {
-  if (!type) return true;
-  if (type === "array") return Array.isArray(value);
-  if (type === "integer") return Number.isInteger(value);
-  if (type === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
-  if (type === "null") return value === null;
-  return typeof value === type;
 }
 class SchemaDefinitionError extends Error { constructor(message) { super(message); this.name = "SchemaDefinitionError"; } }
 class ToolInputValidationError extends SchemaDefinitionError { constructor(message) { super(message); this.name = "ToolInputValidationError"; } }

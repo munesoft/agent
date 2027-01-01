@@ -6,7 +6,7 @@
  * instead of Orchestrator.parallel()'s unbounded Promise.all.
  * (asyncx ships an ESM build, so this adapter is async and lazy-imports it.)
  */
-const { importDep, primary } = require("./_load");
+const { importDep, primary, anySignal } = require("./_load");
 
 /**
  * Concurrency-limited parallel run over an Orchestrator.
@@ -23,7 +23,7 @@ async function boundedParallel(orch, tasks, opts = {}) {
   const { concurrency = 4, context = {}, ...axOpts } = opts;
 
   const jobs = tasks.map((t) => (signal) =>
-    orch.run(t.agent, t.input, { ...context, signal, _files: t.files || [] }));
+    orch.run(t.agent, t.input, { ...context, signal: anySignal(context.signal, signal), _files: t.files || [] }));
 
   const results = await asyncx.map(jobs, { concurrency, ...axOpts });
 

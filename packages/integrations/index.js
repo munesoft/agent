@@ -13,15 +13,15 @@
 
 const { IntegrationError, isAvailable } = require("./_load");
 
-const env         = require("./env");          // @munesoft/envx
-const logging     = require("./logging");      // @munesoft/logx
-const retry       = require("./retry");        // @munesoft/retryx
-const concurrency = require("./concurrency");  // @munesoft/asyncx
-const ids         = require("./ids");          // @munesoft/idx
-const objects     = require("./objects");      // @munesoft/objx
-const normalize   = require("./normalize");    // @munesoft/api-normalizer
-const memory      = require("./memory");       // @munesoft/memoryx
-const loop        = require("./loop");         // @munesoft/loopx
+const { loadAgentEnv } = require("./env"); // @munesoft/envx
+const { attachLogx } = require("./logging"); // @munesoft/logx
+const { withRetry, retryableTool } = require("./retry"); // @munesoft/retryx
+const { boundedParallel } = require("./concurrency"); // @munesoft/asyncx
+const { idFactory, withStableIds } = require("./ids"); // @munesoft/idx
+const { mergeSettings, safeGet, applyDefaults, hasPath } = require("./objects"); // @munesoft/objx
+const { normalizeResponse, inferResponseSchema, normalizingTool } = require("./normalize"); // @munesoft/api-normalizer
+const { createMemoryxStore } = require("./memory"); // @munesoft/memoryx
+const { runAgentLoop } = require("./loop"); // @munesoft/loopx
 
 /** What each adapter needs + why. Handy for docs, health checks, and diagnostics. */
 const STACK = {
@@ -44,7 +44,8 @@ function stackStatus() {
 }
 
 module.exports = {
-  ...env, ...logging, ...retry, ...concurrency,
-  ...ids, ...objects, ...normalize, ...memory, ...loop,
+  loadAgentEnv, attachLogx, withRetry, retryableTool, boundedParallel, idFactory, withStableIds,
+  mergeSettings, safeGet, applyDefaults, hasPath, normalizeResponse, inferResponseSchema,
+  normalizingTool, createMemoryxStore, runAgentLoop,
   STACK, stackStatus, isAvailable, IntegrationError,
 };

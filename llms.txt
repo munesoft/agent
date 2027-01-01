@@ -1,13 +1,13 @@
 # @munesoft/agent
 
-> Node.js framework for reliable AI agents (v3). Pipeline: sanitize → parse intent →
+> Node.js framework for reliable AI agents (v4). Pipeline: sanitize → parse intent →
 > guardrails → ROUTER BRAIN → execute → VERIFY → repair → memory. Includes file-safe
 > multi-agent orchestration, searchable session memory, visual workflows, 21 LLM
-> providers + 23 framework bridges, and an opt-in munesoft-stack integration layer.
+> providers + 22 framework bridges, and an opt-in munesoft-stack integration layer.
 > The core has ZERO runtime dependencies; stack integrations are optional peer deps.
 
 ## Install
-npm install @munesoft/agent   (Node >= 16, CommonJS, zero-dependency core)
+npm install @munesoft/agent   (Node >= 22, require or import, zero-dependency core)
 
 ## Mental model
 An Agent turns natural language into a validated tool call, runs it, then checks the
@@ -52,7 +52,7 @@ per-run KV+history cache.
 
 ## File-safe Orchestration (packages/orchestrator, packages/coordination)
 Orchestrator.parallel(tasks) is file-aware when tasks declare files:[]; overlapping edits are
-rejected (default) or serialized. safeParallel + FileCoordinator expose the primitive.
+rejected (default) or serialized (new Orchestrator({ onConflict: "serialize" })). safeParallel + FileCoordinator expose the primitive.
 researchThenEdit({ researcher, task, editors }) runs a history-research subagent first, then
 runs editors file-safely with the report injected into their context.
 
@@ -71,7 +71,11 @@ repair.attempt, memory.updated, agent.error. on/once/off/emit/emitAsync/waitFor 
 ## LLM providers (createLLM(name, opts))
 openai, anthropic/claude, gemini/google, vertex, azure, bedrock, mistral, cohere, grok/xai,
 perplexity, deepseek, qwen, ernie, huggingface, ollama, together, groq, fireworks, openrouter,
-ai21, novita. Any OpenAI-compatible endpoint via OpenAIAdapter({ baseURL }).
+ai21, novita. Any OpenAI-compatible endpoint: createLLM("openai-compatible", { baseURL, model }).
+Methods: complete({ system, user, format:"json", schema, signal }), functionCall({ system, user, tools, signal }),
+stream({ system, user }) -> async iterator of text.
+Options: apiKey, model, baseURL, effort, temperature, maxTokens, requestTimeout, maxRetries, onUsage, headers,
+extraBody; api ("responses"|"chat") for openai/azure; fallbacks for claude. Errors: LLMError { status, code, retryable }.
 
 ## Framework bridges (createBridge(name, opts))
 langchain, langgraph, crewai, autogen, openai-agents, swarm, llamaindex, semantic-kernel,
@@ -96,10 +100,10 @@ stackStatus() reports which stack packages are installed. Missing package => Int
 ## Errors (all named, instanceof-checkable)
 RouterError, ToolNotFoundError, AmbiguousIntentError, SchemaValidationError,
 ExecutionTimeoutError, AbortedError, CircuitOpenError, GuardrailError, RateLimitError,
-VerifyError, MemoryError, OrchestratorError, WorkflowError, LLMError, IntegrationError.
+VerifyError, MemoryError, OrchestratorError, WorkflowError, LLMError, MCPToolError, IntegrationError.
 
 
 ## Power features
 Durable workflow checkpoints/resume, ApprovalPolicy human gates, ModelRouter fallback routing,
-TraceCollector + Evaluator observability/evals, async-iterator agent streaming, JSON Schema/Zod
+TraceCollector + Evaluator observability/evals, async-iterator agent streaming, JSON Schema/Zod/Standard Schema
 defineTool(), multi-server MCPDiscovery, and PluginRegistry extension bundles.

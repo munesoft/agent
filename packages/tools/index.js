@@ -8,9 +8,8 @@ class ToolRegistry {
     if (this._tools.has(tool.name)) throw new ToolRegistryError(`Tool "${tool.name}" already registered`);
     this._tools.set(tool.name, {
       name: tool.name, description: tool.description,
-      schema: tool.schema || {}, handler: tool.handler,
-      aliases: tool.aliases || tool.options?.aliases || [],
-      options: { timeout: tool.options?.timeout || 10000, retries: tool.options?.retries || 0, tags: tool.options?.tags || [], aliases: tool.aliases || tool.options?.aliases || [] },
+      schema: tool.schema || {}, inputSchema: tool.inputSchema, handler: tool.handler,
+      ...normalizeOptions(tool),
       registeredAt: new Date().toISOString(),
     });
     return this;
@@ -18,9 +17,10 @@ class ToolRegistry {
 
   override(tool) {
     this._validate(tool);
-    this._tools.set(tool.name, { ...(this._tools.get(tool.name) || {}), ...tool,
-      aliases: tool.aliases || tool.options?.aliases || [],
-      options: { timeout: tool.options?.timeout || 10000, retries: tool.options?.retries || 0, tags: tool.options?.tags || [], aliases: tool.aliases || tool.options?.aliases || [] } });
+    const previous = this._tools.get(tool.name) || {};
+    // A new shorthand schema must not be shadowed by the old tool's full JSON Schema.
+    const inputSchema = tool.inputSchema || (tool.schema ? undefined : previous.inputSchema);
+    this._tools.set(tool.name, { ...previous, ...tool, inputSchema, ...normalizeOptions(tool) });
     return this;
   }
 
@@ -32,7 +32,11 @@ class ToolRegistry {
 
   get(name)  { return this._tools.get(name) || null; }
   has(name)  { return this._tools.has(name); }
-  list()     { return Array.from(this._tools.values()).map(({ name, description, schema, options, aliases }) => ({ name, description, schema, tags: options.tags, aliases: aliases || [] })); }
+  list() {
+    return Array.from(this._tools.values()).map(({ name, description, schema, inputSchema, options, aliases }) => ({
+      name, description, schema, ...(inputSchema ? { inputSchema } : {}), tags: options.tags, aliases: aliases || [],
+    }));
+  }
   getByTag(tag) { return this.list().filter(t => t.tags.includes(tag)); }
 
   _validate(tool) {
@@ -40,6 +44,12 @@ class ToolRegistry {
     if (!tool.description)             throw new ToolRegistryError(`Tool "${tool.name}" needs a description`);
     if (typeof tool.handler !== "function") throw new ToolRegistryError(`Tool "${tool.name}" needs a handler`);
   }
+}
+
+/** Keep every option the tool set; unset ones fall back to the agent's `execution` defaults. */
+function normalizeOptions(tool) {
+  const aliases = tool.aliases || tool.options?.aliases || [];
+  return { aliases, options: { ...tool.options, tags: tool.options?.tags || [], aliases } };
 }
 
 class ToolRegistryError extends Error { constructor(m) { super(m); this.name = "ToolRegistryError"; } }

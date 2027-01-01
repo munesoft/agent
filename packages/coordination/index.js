@@ -3,12 +3,12 @@
 /**
  * @munesoft/agent — File Coordination for parallel agents
  *
- * The reviewer's core warning: "be careful about multiple agents editing the same
- * files at once." Your Orchestrator.parallel() runs tasks with Promise.all and has no
- * notion of who's touching what. FileCoordinator adds advisory file claims so
- * overlapping edits are either rejected or serialized — and researchThenEdit() wires
+ * FileCoordinator keeps advisory file claims so parallel agents never edit the same file
+ * at once: overlapping edits are either rejected or serialized. researchThenEdit() adds
  * the "history-research subagent runs first, then editors run" pattern.
  */
+
+let runCount = 0;
 
 class FileCoordinator {
   constructor(opts = {}) {
@@ -64,42 +64,38 @@ async function safeParallel(orch, tasks, opts = {}) {
   const onConflict = opts.onConflict || "reject";
   const context    = opts.context || {};
   const start      = Date.now();
+  const run        = ++runCount; // keeps owners distinct when calls share a coordinator
 
   // Partition into a first wave with no overlap, and a deferred wave.
   const wave = [];
   const deferred = [];
   for (let i = 0; i < tasks.length; i++) {
     const t = tasks[i];
-    const owner = `${t.agent}#${i}`;
+    const owner = `${t.agent}#${run}.${i}`;
     const claim = coord.acquire(owner, t.files || []);
-    if (claim.ok) wave.push({ t, owner });
-    else if (onConflict === "serialize") deferred.push({ t, owner, conflicts: claim.conflicts });
-    else deferred.push({ t, owner, conflicts: claim.conflicts, reject: true });
+    if (claim.ok) wave.push({ t, i, owner });
+    else if (onConflict === "serialize") deferred.push({ t, i, owner });
+    else deferred.push({ t, i, owner, conflicts: claim.conflicts });
   }
 
-  const runOne = async ({ t, owner }) => {
-    try {
-      const result = await orch.run(t.agent, t.input, { ...context, _owner: owner, _files: t.files || [] });
-      return { agent: t.agent, input: t.input, files: t.files || [], result, error: null };
-    } catch (error) {
-      return { agent: t.agent, input: t.input, files: t.files || [], result: null, error };
-    } finally {
-      coord.release(owner);
-    }
+  const results = new Array(tasks.length); // same order as `tasks`
+  const finish = ({ t, i }, result, error) => {
+    results[i] = { agent: t.agent, input: t.input, files: t.files || [], result, error };
+  };
+  const runOne = async (entry) => {
+    const { t, i, owner } = entry;
+    try { finish(entry, await orch.run(t.agent, t.input, { ...context, _parallelIndex: i, _owner: owner, _files: t.files || [] }), null); }
+    catch (error) { finish(entry, null, error); }
+    finally { coord.release(owner); }
   };
 
-  const results = await Promise.all(wave.map(runOne));
+  await Promise.all(wave.map(runOne));
 
-  // Handle deferred tasks.
-  for (const d of deferred) {
-    if (d.reject) {
-      results.push({ agent: d.t.agent, input: d.t.input, files: d.t.files || [], result: null, error: new FileConflictError(d.conflicts) });
-      continue;
-    }
-    // serialize: claim now that holders have released, then run
-    const claim = coord.acquire(d.owner, d.t.files || []);
-    if (!claim.ok) { results.push({ agent: d.t.agent, input: d.t.input, files: d.t.files || [], result: null, error: new FileConflictError(claim.conflicts) }); continue; }
-    results.push(await runOne(d));
+  for (const entry of deferred) {
+    // Rejected tasks carry their conflicts; serialized ones claim again now the wave is done.
+    const conflicts = entry.conflicts || coord.acquire(entry.owner, entry.t.files || []).conflicts;
+    if (conflicts.length) finish(entry, null, new FileConflictError(conflicts));
+    else await runOne(entry);
   }
 
   return {
